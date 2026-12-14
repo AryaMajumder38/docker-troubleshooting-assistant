@@ -1,0 +1,56 @@
+services:
+  qdrant:
+    image: qdrant/qdrant:latest
+    container_name: imesh-qdrant
+    restart: unless-stopped
+    ports:
+      - "6333:6333"
+      - "6334:6334"
+    volumes:
+      - qdrant_data:/qdrant/storage
+    networks:
+      - rag_net
+
+  redis:
+    image: redis:7-alpine
+    container_name: imesh-redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    networks:
+      - rag_net
+
+  langflow:
+    image: langflowai/langflow:latest
+    container_name: imesh-langflow
+    restart: unless-stopped
+    depends_on:
+      - qdrant
+      - redis
+    ports:
+      - "7860:7860"
+    environment:
+      - LANGFLOW_AUTO_LOGIN=true
+      - LANGFLOW_CONFIG_DIR=/app/langflow
+      - LANGFLOW_DATABASE_URL=sqlite:////app/langflow/langflow.db
+      - LANGFLOW_COMPONENTS_PATH=/app/components
+      - LANGFLOW_RESTRICT_LOCAL_FILE_ACCESS=false
+      - GOOGLE_API_KEY=${GOOGLE_API_KEY:-}
+    volumes:
+      - langflow_data:/app/langflow
+      - ./knowledge:/app/knowledge:ro
+      - ./components:/app/components:ro
+    networks:
+      - rag_net
+
+volumes:
+  qdrant_data:
+  redis_data:
+  langflow_data:
+
+networks:
+  rag_net:
+    driver: bridge
