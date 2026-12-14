@@ -1,0 +1,73 @@
+TITLE: Docker Networking, Container-to-Container DNS, and Port Binding Runbook
+DOCUMENT_ID: 02_docker_networking_and_dns.txt
+DOMAIN: Docker Troubleshooting
+
+============================================================
+SECTION 1: Connection Refused Between Two Containers Using localhost
+============================================================
+Symptom:
+Container A (for example, a Go API or Langflow) tries to connect to Container B (for example, Redis at `localhost:6379` or Qdrant at `localhost:6333`) and fails with `dial tcp 127.0.0.1:6333: connect: connection refused`.
+
+Root Cause:
+Every Docker container runs in its own isolated Linux network namespace with its own loopback interface (`127.0.0.1` / `localhost`). Inside Container A, `localhost` refers ONLY to Container A itself — never to the host machine and never to Container B.
+
+Diagnostic Commands:
+- List networks and confirm both containers share the same user-defined network:
+  `docker network ls`
+  `docker network inspect <network_name>`
+- Test DNS resolution from inside Container A:
+  `docker exec -it <container_a> sh -c "getent hosts <service_b_name> || nslookup <service_b_name>"`
+
+Resolution:
+1. Place both services on the same user-defined bridge network (Docker Compose creates one automatically per project).
+2. Connect using the Docker Compose service name instead of `localhost` — for example, `http://qdrant:6333` or `redis:6379` instead of `localhost:6333` or `localhost:6379`.
+3. If a container genuinely needs to reach a service running directly on the macOS/Windows host (not in a container), use `host.docker.internal:<port>`.
+
+============================================================
+SECTION 2: Service Name DNS Fails on the Default Bridge Network
+============================================================
+Symptom:
+Two containers started manually with `docker run` (without `--network`) cannot resolve each other by container name (`Temporary failure in name resolution`), even though they can ping each other's raw IP addresses.
+
+Root Cause:
+Docker's legacy default `bridge` network does NOT provide automatic container-name DNS resolution. Only user-defined bridge networks enable Docker's embedded DNS server at `127.0.0.11`.
+
+Diagnostic Commands:
+- Check which network each container is attached to:
+  `docker inspect --format '{{json .NetworkSettings.Networks}}' <container_name>`
+
+Resolution:
+Create a user-defined bridge network (`docker network create app_net`) and start both containers with `--network app_net`, or use `docker-compose.yml` which automatically attaches all services to a project-scoped user-defined bridge network.
+
+============================================================
+SECTION 3: Port Mapped With -p, Yet Host Requests Fail (Empty Reply / Connection Reset)
+============================================================
+Symptom:
+You ran `docker run -p 8080:8080 my-app` and `docker ps` shows `0.0.0.0:8080->8080/tcp`, yet `curl http://localhost:8080` returns `Connection reset by peer` or `Empty reply from server`.
+
+Root Cause:
+The server inside the container is listening only on `127.0.0.1:8080` (container loopback) instead of `0.0.0.0:8080` (all interfaces). Traffic forwarded by Docker's port proxy arrives on the container's `eth0` interface, not `lo`, so the app rejects it.
+
+Diagnostic Commands:
+- Check which interface and port the process inside the container is bound to:
+  `docker exec <container_name> sh -c "ss -tulpn || netstat -tulpn"`
+- Test from inside the container itself:
+  `docker exec <container_name> curl -v http://127.0.0.1:8080`
+
+Resolution:
+Configure the server inside the container to bind to `0.0.0.0` (all interfaces):
+- Go: `net.Listen("tcp", ":8080")` or `0.0.0.0:8080`
+- FastAPI / Uvicorn: `uvicorn main:app --host 0.0.0.0 --port 8080`
+- Vite / Next.js dev server: `--host 0.0.0.0` or `-H 0.0.0.0`
+
+============================================================
+SECTION 4: Wrong Port Order in -p Mapping
+============================================================
+Symptom:
+Container listens on port 3000, user runs `-p 3000:8080`, and `http://localhost:8080` says connection refused.
+
+Root Cause:
+Docker's port syntax is always `-p <HOST_PORT>:<CONTAINER_PORT>`. Reversing the two numbers forwards host port 3000 to container port 8080 (where nothing is listening).
+
+Resolution:
+Always put the host port first and the container's internal listening port second: `-p 8080:3000` maps `localhost:8080` on your Mac to port `3000` inside the container.

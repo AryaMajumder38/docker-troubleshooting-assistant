@@ -1,0 +1,81 @@
+TITLE: Docker Container Crashes and Exit Codes Runbook
+DOCUMENT_ID: 01_container_crashes_and_exit_codes.txt
+DOMAIN: Docker Troubleshooting
+
+============================================================
+SECTION 1: Container Exits Immediately After docker run (Exit Code 0)
+============================================================
+Symptom:
+Running `docker run -d my-app` starts the container, and `docker ps` shows nothing. Running `docker ps -a` shows Status: `Exited (0)`.
+
+Root Cause:
+A Docker container only stays alive as long as its PID 1 foreground process is running. If the CMD or ENTRYPOINT starts a background daemon (for example, `nginx` without `daemon off;`) or runs a short-lived script that finishes cleanly, Docker sees PID 1 exit with status 0 and stops the container.
+
+Diagnostic Commands:
+- Check stopped containers and exit status:
+  `docker ps -a --format "table {{.Names}}\t{{.Status}}\t{{.Command}}"`
+- Inspect configured ENTRYPOINT and CMD:
+  `docker inspect --format '{{.Config.Entrypoint}} {{.Config.Cmd}}' <container_name>`
+
+Resolution:
+Run the main process in the foreground so it stays attached as PID 1. For example, use `nginx -g "daemon off;"` or run your Go/Python binary directly via exec-form `CMD ["./server"]` instead of backgrounding it with `&`.
+
+============================================================
+SECTION 2: Application Crash on Startup (Exit Code 1)
+============================================================
+Symptom:
+`docker ps -a` shows `Exited (1)` or the container is stuck in a `Restarting` loop.
+
+Root Cause:
+Exit code 1 indicates an unhandled application error: missing environment variable (such as a database URL or API key), syntax/runtime panic, missing config file, or failing to bind a port.
+
+Diagnostic Commands:
+- View the last 100 log lines with timestamps:
+  `docker logs --tail 100 -t <container_name>`
+- Follow live logs during a restart loop:
+  `docker logs -f <container_name>`
+- Override the entrypoint to inspect the filesystem interactively:
+  `docker run --rm -it --entrypoint sh <image_name>`
+
+Resolution:
+Read the exact stack trace or error line in `docker logs`. Verify required environment variables via `docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' <container_name>` and pass missing variables via `.env` or `environment:` in `docker-compose.yml`.
+
+============================================================
+SECTION 3: Out of Memory Kill — OOMKilled (Exit Code 137)
+============================================================
+Symptom:
+Container dies abruptly under load with Status `Exited (137)`. Application logs often stop mid-request without a stack trace.
+
+Root Cause:
+Exit code 137 = 128 + 9 (`SIGKILL`). In Docker, this almost always means the Linux kernel OOM killer terminated the container because it exceeded its configured memory limit (or the host/Docker Desktop VM ran out of RAM). It can also happen if `docker kill` was manually sent or `docker stop` timed out after 10 seconds and fell back to `SIGKILL`.
+
+Diagnostic Commands:
+- Confirm whether the kernel OOM killer killed the container:
+  `docker inspect <container_name> --format 'OOMKilled={{.State.OOMKilled}} ExitCode={{.State.ExitCode}}'`
+- Monitor live memory and CPU usage before it crashes:
+  `docker stats --no-stream`
+- Check Docker events for `oom` signals:
+  `docker events --since 30m --filter event=oom`
+
+Resolution:
+1. If `OOMKilled=true`, either raise the container memory limit in `docker-compose.yml` (`deploy.resources.limits.memory: 1G` or `mem_limit: 1g`) or increase Docker Desktop's allocated VM RAM.
+2. Profile the application for memory leaks (unbounded caches, goroutine leaks, or loading huge files into RAM instead of streaming).
+3. If `OOMKilled=false` and exit code 137 happened during `docker stop`, ensure your app handles `SIGTERM` gracefully (and use exec-form `CMD ["./app"]`, not shell-form `CMD ./app`, so `SIGTERM` reaches PID 1 instead of being swallowed by `/bin/sh`).
+
+============================================================
+SECTION 4: Command Not Found / Missing Binary (Exit Code 126 and 127)
+============================================================
+Symptom:
+Container fails instantly with `Exited (127)` (`exec: "...": executable file not found in $PATH`) or `Exited (126)` (permission denied / cannot execute).
+
+Root Cause:
+- Exit code 127: The binary or script in `CMD`/`ENTRYPOINT` does not exist in the image, is not in `$PATH`, or a dynamically linked Go/C binary was copied into an Alpine/distroless image missing `glibc`.
+- Exit code 126: The script exists, but lacks executable permission (`chmod +x`) or has Windows CRLF (`\r\n`) line endings in its shebang (`#!/bin/sh\r`).
+
+Diagnostic Commands:
+- Inspect the container filesystem and binary linkage:
+  `docker run --rm -it --entrypoint sh <image_name> -c "ls -la /app && which <binary>"`
+
+Resolution:
+- For Exit 127 with Go binaries on Alpine/Scratch: compile statically with `CGO_ENABLED=0 GOOS=linux go build -o server .`.
+- For Exit 126 on shell scripts: run `chmod +x entrypoint.sh` in the Dockerfile and ensure LF (`\n`) line endings.

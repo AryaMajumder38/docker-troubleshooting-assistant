@@ -1,0 +1,85 @@
+TITLE: Docker Image Builds, Caching, Multi-Stage Builds, and Compose Startup Race Conditions
+DOCUMENT_ID: 04_image_builds_and_compose_debugging.txt
+DOMAIN: Docker Troubleshooting
+
+============================================================
+SECTION 1: App Crashes Because depends_on Did Not Wait for Database Readiness
+============================================================
+Symptom:
+In `docker-compose.yml`, the API service has `depends_on: [postgres]` or `depends_on: [qdrant]`, yet on first `docker compose up` the API immediately crashes with `connection refused` even though the database starts 3 seconds later.
+
+Root Cause:
+A plain `depends_on` list only waits for the dependent container to be *started* (process launched) — NOT for the database inside it to finish initializing and listening on its TCP port.
+
+Diagnostic Commands:
+- Compare startup timestamps across services:
+  `docker compose logs -t`
+- Check current health status of containers:
+  `docker compose ps`
+
+Resolution:
+1. Add a `healthcheck` block to the database service (for example, `pg_isready` for Postgres or an HTTP check for Qdrant/Redis).
+2. Update the dependent service to use the long syntax:
+   ```yaml
+   depends_on:
+     db:
+       condition: service_healthy
+   ```
+3. Also add retry-with-backoff in your application startup code (good distributed systems practice — containers can restart at any time in production).
+
+============================================================
+SECTION 2: Slow Docker Builds Re-Downloading Dependencies Every Time
+============================================================
+Symptom:
+Changing a single line of application code forces `docker build` to re-run `go mod download`, `pip install`, or `npm install` from scratch.
+
+Root Cause:
+Docker builds images layer by layer and invalidates the cache for a layer and EVERY subsequent layer as soon as any input file changes. Running `COPY . .` before installing dependencies invalidates the dependency layer on every source edit.
+
+Diagnostic Commands:
+- Inspect build steps and see which layer missed cache (`CACHED` vs uncached):
+  `docker build --progress=plain .`
+
+Resolution:
+Order Dockerfile instructions from least-frequently changed to most-frequently changed:
+1. `COPY go.mod go.sum ./` (or `requirements.txt` / `package.json`)
+2. `RUN go mod download` (or `pip install -r requirements.txt`)
+3. `COPY . .`
+4. `RUN go build ...`
+Also add a `.dockerignore` file excluding `.git`, `node_modules`, `.venv`, and local build artifacts so Docker does not send gigabytes of build context to the daemon.
+
+============================================================
+SECTION 3: Bloated Image Sizes (1GB+ for a Small Backend App)
+============================================================
+Symptom:
+A simple Go or Python backend image is 900 MB to 1.5 GB, slowing down CI pushes and container pulls.
+
+Root Cause:
+Shipping full SDK toolchains, compilers (`gcc`, full Go SDK), and dev dependencies inside the final runtime image instead of separating build time from runtime.
+
+Diagnostic Commands:
+- Inspect image sizes and layer breakdown:
+  `docker images`
+  `docker history <image_name>`
+
+Resolution:
+Use a **multi-stage Dockerfile**: compile the app in a builder stage (`FROM golang:1.23-alpine AS builder`), then copy ONLY the compiled binary into a minimal runtime image (`FROM alpine:3.20` or `gcr.io/distroless/static`). For Go apps, this routinely drops image size from ~800 MB down to ~15 MB.
+
+============================================================
+SECTION 4: Disk Full — "no space left on device"
+============================================================
+Symptom:
+`docker build` or `docker compose up` fails with `write ...: no space left on device`, even though your Mac still shows free disk space.
+
+Root Cause:
+Docker Desktop runs inside a Linux VM with a capped virtual disk image, and dangling images, old build cache layers, and orphaned volumes accumulate inside that VM over time.
+
+Diagnostic Commands:
+- Check Docker disk consumption by category (images, containers, volumes, build cache):
+  `docker system df`
+
+Resolution:
+Safely clear unused build cache and dangling images without touching running containers or named volumes:
+- `docker builder prune -f`
+- `docker image prune -f`
+- Only run `docker system prune --volumes` if you are sure you do not need any stopped container's named volumes.

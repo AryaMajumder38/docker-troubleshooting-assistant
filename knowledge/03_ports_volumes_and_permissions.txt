@@ -1,0 +1,72 @@
+TITLE: Docker Ports, Volumes, Data Persistence, and Permissions Runbook
+DOCUMENT_ID: 03_ports_volumes_and_permissions.txt
+DOMAIN: Docker Troubleshooting
+
+============================================================
+SECTION 1: Port Already Allocated Error
+============================================================
+Symptom:
+`docker compose up` or `docker run` fails with:
+`Bind for 0.0.0.0:6333 failed: port is already allocated` or `address already in use`.
+
+Root Cause:
+Another process on the host (or another already-running Docker container) is currently bound to that host port.
+
+Diagnostic Commands:
+- Find which Docker container is holding the port:
+  `docker ps --format "table {{.Names}}\t{{.Ports}}"`
+- Find which host process on macOS/Linux is using port 6333:
+  `lsof -i :6333`
+
+Resolution:
+Either stop the conflicting container/process (`docker stop <old_container>`) or remap ONLY the host-side port in `docker-compose.yml` (for example, `"6335:6333"`). Remember: container-to-container traffic inside the Docker network still uses the internal port (`qdrant:6333`), unaffected by host port remapping.
+
+============================================================
+SECTION 2: Data Lost After Recreating Containers
+============================================================
+Symptom:
+Database rows, vector embeddings in Qdrant, or saved Langflow flows vanish after running `docker compose down` + `docker compose up`, or after rebuilding an image.
+
+Root Cause:
+1. Writing data inside the container's ephemeral writable layer without mounting a volume — removing the container permanently deletes its writable layer.
+2. Running `docker compose down -v`: the `-v` flag explicitly deletes all named volumes declared in `docker-compose.yml`.
+
+Diagnostic Commands:
+- Inspect mounted volumes for a container:
+  `docker inspect --format '{{json .Mounts}}' <container_name>`
+- List existing Docker volumes:
+  `docker volume ls`
+
+Resolution:
+1. Always attach a named volume to stateful paths (such as `qdrant_data:/qdrant/storage` for Qdrant or `langflow_data:/app/langflow_data` for Langflow).
+2. Use `docker compose down` (without `-v`) for routine restarts so persistent volumes survive. Only pass `-v` when you intentionally want a clean wipe.
+
+============================================================
+SECTION 3: Permission Denied (EACCES) on Mounted Volumes
+============================================================
+Symptom:
+A container running as a non-root user (for example UID 1000) fails with `PermissionError: [Errno 13] Permission denied` when writing to a host bind mount or named volume.
+
+Root Cause:
+Linux file permissions are enforced by numeric UID/GID, not usernames. If the mounted directory is owned by `root:root` (UID 0) with mode `755`, a container process running as UID 1000 cannot write to it.
+
+Diagnostic Commands:
+- Check which UID/GID the container runs as and who owns the target directory:
+  `docker exec <container_name> id`
+  `docker exec <container_name> ls -ld /app/data`
+
+Resolution:
+- For named volumes: set ownership in the Dockerfile (`RUN mkdir -p /app/data && chown -R 1000:1000 /app/data`) BEFORE switching to `USER 1000` so Docker copies the ownership when initializing an empty named volume.
+- For read-only host config or knowledge folders: mount with `:ro` (`./knowledge:/app/knowledge:ro`) so the container only needs read permission.
+
+============================================================
+SECTION 4: Leaking Secrets Into Images or Git
+============================================================
+Symptom:
+API keys (`GOOGLE_API_KEY`, `OPENAI_API_KEY`) accidentally show up in `docker history <image>` or get pushed to GitHub.
+
+Root Cause:
+Hardcoding secrets in `ENV` or `ARG` inside a `Dockerfile` bakes them permanently into image layers, and committing `.env` exposes them in Git history.
+
+Resolution:
+Never bake API keys into a `Dockerfile`. Keep `.env` in `.gitignore`, commit only `.env.example` with placeholder values, and inject real keys at runtime via `env_file` or runtime environment variables.
